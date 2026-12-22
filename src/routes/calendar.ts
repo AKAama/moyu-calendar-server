@@ -3,6 +3,7 @@ import {
   getDaysToFriday,
   getNextHoliday,
   getNextRestDay,
+  getDayInfo,
   getMonthlyWorkdayCount,
   holidayEveName,
   holidayName,
@@ -35,6 +36,15 @@ export async function registerCalendarRoutes(app: FastifyInstance) {
     }
 
     const nextRestDay = getNextRestDay(date);
+    const [year, month] = date.split('-').map(Number);
+    const monthlyDays = Array.from({ length: new Date(year, month, 0).getDate() }, (_, index) => {
+      const day = `${date.slice(0, 7)}-${String(index + 1).padStart(2, '0')}`;
+      const info = getDayInfo(day);
+      const kind = info?.type === 'transfer_workday' ? 'makeup'
+        : info?.type === 'public_holiday' ? 'holiday'
+        : isWorkday(day) ? 'workday' : 'rest';
+      return { date: day, kind, name: info?.name ?? null };
+    });
 
     return {
       date,
@@ -45,6 +55,7 @@ export async function registerCalendarRoutes(app: FastifyInstance) {
       holidayName: holidayName(date),
       holidayEveName: holidayEveName(date),
       monthlyWorkdays: getMonthlyWorkdayCount(date),
+      monthlyDays,
       daysToFriday: getDaysToFriday(date),
       daysToRestDay: nextRestDay.days,
       nextRestDate: nextRestDay.date,
