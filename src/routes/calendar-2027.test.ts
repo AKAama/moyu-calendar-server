@@ -52,3 +52,24 @@ test('GET /api/calendar handles 2027 holidays and adjusted workdays', async (t) 
   assert.equal(prior.holidayName, '国庆节');
   assert.equal(prior.nextHoliday.end, '2026-10-07');
 });
+
+test('monthly calendar returns consistent workday, rest, holiday and makeup classifications', async (t) => {
+  const app = Fastify();
+  t.after(() => app.close());
+  await app.register(registerCalendarRoutes);
+  const month = async (date: string) => {
+    const res = await app.inject({ method: 'GET', url: '/api/calendar', query: { date } });
+    assert.equal(res.statusCode, 200);
+    return res.json();
+  };
+  const january = await month('2027-01-01');
+  assert.equal(january.monthlyDays.length, 31);
+  assert.deepEqual(january.monthlyDays[0], { date: '2027-01-01', kind: 'holiday', name: '元旦' });
+  assert.equal(january.monthlyDays[3].kind, 'workday');
+  assert.equal(january.monthlyDays[8].kind, 'rest');
+  assert.deepEqual(january.monthlyDays[30], { date: '2027-01-31', kind: 'makeup', name: '春节补班' });
+  assert.equal(january.monthlyDays.filter((d: { kind: string }) => d.kind === 'workday' || d.kind === 'makeup').length, january.monthlyWorkdays);
+  assert.deepEqual((await month('2027-01-31')).monthlyDays, january.monthlyDays);
+  assert.equal((await month('2027-02-01')).monthlyDays.length, 28);
+  assert.equal((await month('2028-02-01')).monthlyDays.length, 29);
+});
