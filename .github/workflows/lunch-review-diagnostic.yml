@@ -1,4 +1,4 @@
-name: Lunch review diagnostic (read-only)
+name: Lunch response shape diagnostic (read-only)
 
 on:
   push:
@@ -36,11 +36,16 @@ jobs:
             const enabled = c.enabled === 'true' || c.enabled === '1';
             let official = false;
             try { official = new URL(c.deepseekBaseUrl).origin === 'https://api.deepseek.com'; } catch {}
+            let basePathType = 'invalid';
+            try {
+              const path = new URL(c.deepseekBaseUrl).pathname.replace(/\/$/, '');
+              basePathType = !path ? 'root' : path === '/v1' ? 'v1' : path.endsWith('/chat/completions') ? 'completion-endpoint' : 'other';
+            } catch {}
             const modelType = c.deepseekModel === 'deepseek-v4-flash' ? 'legacy-flash'
               : c.deepseekModel === 'deepseek-flash' ? 'current-flash' : 'other';
             console.log('LUNCH_DIAG ' + JSON.stringify({
               check: 'configuration', enabled, keyConfigured: Boolean(c.deepseekApiKey),
-              provider: official ? 'official-deepseek' : 'custom', modelType
+              provider: official ? 'official-deepseek' : 'custom', modelType, basePathType
             }));
             if (!enabled || !c.deepseekApiKey) process.exit(0);
 
@@ -60,6 +65,36 @@ jobs:
                   const resp = await realFetch(url, { ...init, signal: requestSignal });
                   upstreamStatus = resp.status;
                   headerMs = Date.now() - started;
+                  let classification = { check: 'response-shape', status: resp.status,
+                    contentType: resp.headers.get('content-type')?.includes('text/html') ? 'html'
+                      : resp.headers.get('content-type')?.includes('json') ? 'json' : 'other',
+                    redirected: resp.redirected };
+                  try {
+                    const raw = (await resp.clone().text()).trim();
+                    classification.empty = raw.length === 0;
+                    classification.html = /^<!doctype html|^<html|^<head/i.test(raw);
+                    try {
+                      const parsed = JSON.parse(raw);
+                      classification.json = true;
+                      classification.hasError = Boolean(parsed?.error);
+                      classification.hasChoices = Array.isArray(parsed?.choices);
+                      const first = parsed?.choices?.[0];
+                      const content = first?.message?.content;
+                      classification.contentTypeInChoice = typeof content;
+                      classification.contentBlank = typeof content === 'string' && !content.trim();
+                      classification.contentCodeFence = typeof content === 'string' && content.trim().startsWith('~~~');
+                      if (typeof content === 'string' && content.trim()) {
+                        classification.contentCodeFence = /^\s*```/.test(content) || /^\s*~~~/.test(content);
+                        try {
+                          const output = JSON.parse(content);
+                          classification.contentJson = true;
+                          classification.safeBoolean = typeof output?.safe === 'boolean';
+                        } catch { classification.contentJson = false; }
+                      }
+                      classification.finishReason = ['stop','length','content_filter','tool_calls'].includes(first?.finish_reason) ? first.finish_reason : 'other-or-missing';
+                    } catch { classification.json = false; }
+                  } catch { classification.readFailed = true; }
+                  console.log('LUNCH_DIAG ' + JSON.stringify(classification));
                   return resp;
                 } catch (err) {
                   const code = err?.cause?.code;
