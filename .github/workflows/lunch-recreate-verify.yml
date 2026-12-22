@@ -1,0 +1,124 @@
+name: Recreate lunch backend with current config and verify
+
+on:
+  push:
+    branches: [ops/lunch-recreate-20261222]
+    paths: ['.github/workflows/lunch-recreate-verify.yml']
+
+permissions:
+  contents: read
+
+jobs:
+  diagnose:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Recreate existing backend without image update and verify
+        uses: appleboy/ssh-action@v1
+        with:
+          host: ${{ secrets.DEPLOY_HOST }}
+          username: ${{ secrets.DEPLOY_USER }}
+          password: ${{ secrets.DEPLOY_PASSWORD }}
+          command_timeout: 3m
+          script: |
+            set -e
+            cd /opt/moyu-calendar-server
+            export REGISTRY_IMAGE=crpi-3xux8vqn35fw00z9.cn-shanghai.personal.cr.aliyuncs.com/project_hub/moyu-calendar-server
+            test -f .env
+            old_id="$(docker inspect --format '{{.Id}}' moyu-calendar-server)"
+            old_image="$(docker inspect --format '{{.Image}}' moyu-calendar-server)"
+            expected_image="$(docker image inspect --format '{{.Id}}' "$REGISTRY_IMAGE:latest")"
+            current_service="$(docker compose ps -q moyu-calendar-server)"
+            old_volume="$(docker inspect --format '{{range .Mounts}}{{if and (eq .Destination "/app/data") (eq .Type "volume")}}{{.Name}}{{end}}{{end}}' moyu-calendar-server)"
+            if [ "$old_id" != "$current_service" ] || [ "$old_image" != "$expected_image" ] || [ -z "$old_volume" ]; then
+              echo 'LUNCH_OPS {"phase":"preflight","ok":false}'
+              exit 1
+            fi
+            echo 'LUNCH_OPS {"phase":"preflight","ok":true,"sameLocalImage":true,"dataVolumePresent":true}'
+            docker compose up -d --no-deps --force-recreate --no-build --pull never moyu-calendar-server
+            new_id="$(docker inspect --format '{{.Id}}' moyu-calendar-server)"
+            new_image="$(docker inspect --format '{{.Image}}' moyu-calendar-server)"
+            new_volume="$(docker inspect --format '{{range .Mounts}}{{if and (eq .Destination "/app/data") (eq .Type "volume")}}{{.Name}}{{end}}{{end}}' moyu-calendar-server)"
+            test "$old_id" != "$new_id"
+            test "$old_image" = "$new_image"
+            test "$old_volume" = "$new_volume"
+            echo 'LUNCH_OPS {"phase":"recreated","ok":true,"sameImage":true,"sameDataVolume":true}'
+            healthy=false
+            for attempt in $(seq 1 15); do
+              if curl -sf --max-time 3 -o /dev/null http://127.0.0.1:3001/api/health; then healthy=true; break; fi
+              sleep 2
+            done
+            if [ "$healthy" != true ]; then
+              echo 'LUNCH_OPS {"phase":"health","ok":false}'
+              exit 1
+            fi
+            echo 'LUNCH_OPS {"phase":"health","ok":true}'
+            docker exec -i moyu-calendar-server node --input-type=module <<'NODE'
+            import { reviewLunchContentWithLlm } from './dist/lib/content-review.js';
+            const config = {
+              contentReview: {
+                enabled: process.env.CONTENT_REVIEW_ENABLED ?? 'false',
+                deepseekApiKey: process.env.DEEPSEEK_API_KEY ?? '',
+                deepseekBaseUrl: process.env.DEEPSEEK_BASE_URL ?? 'https://api.deepseek.com',
+                deepseekModel: process.env.DEEPSEEK_MODEL ?? 'deepseek-v4-flash'
+              }
+            };
+            const c = config.contentReview;
+            const enabled = c.enabled === 'true' || c.enabled === '1';
+            let official = false;
+            try { official = new URL(c.deepseekBaseUrl).origin === 'https://api.deepseek.com'; } catch {}
+            const modelType = c.deepseekModel === 'deepseek-v4-flash' ? 'legacy-flash'
+              : c.deepseekModel === 'deepseek-flash' ? 'current-flash' : 'other';
+            console.log('LUNCH_DIAG ' + JSON.stringify({
+              check: 'configuration', enabled, keyConfigured: Boolean(c.deepseekApiKey),
+              provider: official ? 'official-deepseek' : 'custom', modelType, baseExplicit: process.env.DEEPSEEK_BASE_URL !== undefined
+            }));
+            if (!enabled || !c.deepseekApiKey) process.exit(0);
+
+            const realFetch = globalThis.fetch;
+            const fields = [{ label: 'item', value: '番茄炒蛋' }, { label: 'name', value: '小鱼' }];
+            const allowedCodes = new Set(['ENOTFOUND','EAI_AGAIN','ECONNREFUSED','ECONNRESET','ETIMEDOUT','UND_ERR_CONNECT_TIMEOUT','UND_ERR_HEADERS_TIMEOUT','UND_ERR_SOCKET']);
+            async function check(label, options = {}) {
+              let upstreamStatus = null;
+              let requestSignal;
+              let networkCode = null;
+              let headerMs = null;
+              const started = Date.now();
+              const testConfig = { contentReview: {...c, ...(options.model ? {deepseekModel: options.model} : {}) } };
+              globalThis.fetch = async (url, init) => {
+                requestSignal = options.timeout ? AbortSignal.timeout(options.timeout) : init?.signal;
+                try {
+                  const resp = await realFetch(url, { ...init, signal: requestSignal });
+                  upstreamStatus = resp.status;
+                  headerMs = Date.now() - started;
+                  return resp;
+                } catch (err) {
+                  const code = err?.cause?.code;
+                  networkCode = requestSignal?.aborted ? 'TIMEOUT' : allowedCodes.has(code) ? code : 'NETWORK_ERROR';
+                  throw err;
+                }
+              };
+              try {
+                const result = await reviewLunchContentWithLlm(testConfig, fields);
+                const elapsedMs = Date.now() - started;
+                const timedOut = Boolean(requestSignal?.aborted);
+                const outcome = result.skipped ? 'skipped' : result.safe ? 'accepted'
+                  : result.reason === 'LLM 内容审核服务暂时不可用' ? 'upstream_http_error'
+                  : result.reason === 'LLM 内容审核返回为空' ? 'empty_model_output'
+                  : result.reason === 'LLM 内容审核请求失败' ? (timedOut ? 'timeout' : networkCode ? 'network_error' : 'invalid_or_interrupted_response')
+                  : 'model_rejected_test_content';
+                const data = {check: label, upstreamStatus, headerMs, elapsedMs, timedOut, networkCode, outcome};
+                console.log('LUNCH_DIAG ' + JSON.stringify(data));
+                return data;
+              } catch {
+                console.log('LUNCH_DIAG ' + JSON.stringify({check: label, outcome: 'diagnostic_error'}));
+                return {};
+              } finally { globalThis.fetch = realFetch; }
+            }
+            const first = await check('current-configuration');
+            if (first.timedOut) {
+              await check('same-configuration-longer-timeout', {timeout: 15000});
+            } else if (official && modelType === 'legacy-flash' && [400,404,422].includes(first.upstreamStatus)) {
+              await check('current-model-name', {model: 'deepseek-flash', timeout: 15000});
+            }
+            NODE
