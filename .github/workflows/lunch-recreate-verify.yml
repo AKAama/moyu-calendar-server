@@ -37,27 +37,60 @@ jobs:
             if [ "$project_ok" = true ]; then current_service="$(docker compose -p "$project" ps -q moyu-calendar-server || true)"; fi
             current_id=""
             if [ -n "$current_service" ]; then current_id="$(docker inspect --format '{{.Id}}' "$current_service" 2>/dev/null || true)"; fi
-            old_volume="$(docker inspect --format '{{range .Mounts}}{{if and (eq .Destination "/app/data") (eq .Type "volume")}}{{.Name}}{{end}}{{end}}' moyu-calendar-server)"
+            actual_mounts="$(docker inspect --format '{{json .Mounts}}' moyu-calendar-server)"
+            db_path="$(docker exec moyu-calendar-server node -e 'const fs=require("node:fs");const path=require("node:path");const p=path.resolve(process.env.DATABASE_PATH ?? "data/moyu-calendar.sqlite");if(!fs.existsSync(p)||!fs.statSync(p).isFile()) process.exit(2);process.stdout.write(p)')"
             same_container=false
             same_image=false
-            volume_ok=false
             if [ "$old_id" = "$current_id" ]; then same_container=true; fi
             if [ "$old_image" = "$expected_image" ]; then same_image=true; fi
-            if [ -n "$old_volume" ] && docker volume inspect "$old_volume" >/dev/null 2>&1; then volume_ok=true; fi
-            printf 'LUNCH_OPS {"phase":"preflight","projectMatches":%s,"sameContainer":%s,"sameLocalImage":%s,"dataVolumePresent":%s}\n' "$project_ok" "$same_container" "$same_image" "$volume_ok"
-            if [ "$project_ok" != true ] || [ "$same_container" != true ] || [ "$same_image" != true ] || [ "$volume_ok" != true ]; then
-              echo 'LUNCH_OPS {"phase":"preflight","ok":false}'
+            if [ "$project_ok" != true ] || [ "$same_container" != true ] || [ "$same_image" != true ]; then
+              printf 'LUNCH_OPS {"phase":"preflight","projectMatches":%s,"sameContainer":%s,"sameLocalImage":%s,"ok":false}\n' "$project_ok" "$same_container" "$same_image"
               exit 1
             fi
-            echo 'LUNCH_OPS {"phase":"preflight","ok":true}'
+            # Validate the current SQLite path against the desired Compose configuration and
+            # prove the backing mount is the exact same named volume OR bind mount.
+            # Compose JSON is consumed locally; no environment values or mount paths are logged.
+            docker compose -p "$project" config --format json | python3 -c '
+            import sys, json, os, posixpath
+            config=json.load(sys.stdin)
+            mounts=json.loads(sys.argv[1])
+            db=sys.argv[2]
+            service=config["services"]["moyu-calendar-server"]
+            env=service.get("environment") or {}
+            raw=env.get("DATABASE_PATH")
+            desired=posixpath.normpath(posixpath.join("/app",raw if raw is not None else "data/moyu-calendar.sqlite"))
+            match=[m for m in mounts if db.startswith(m["Destination"].rstrip("/")+"/") or db == m["Destination"]]
+            actual=max(match,key=lambda m:len(m["Destination"]),default=None)
+            kind=actual.get("Type","none") if actual else "none"
+            entries=[m for m in service.get("volumes",[]) if isinstance(m,dict) and actual and m.get("target")==actual["Destination"]]
+            target=entries[0] if len(entries)==1 else {}
+            persistent=False
+            if actual and kind=="bind" and target.get("type")=="bind":
+                persistent=os.path.realpath(target.get("source",""))==os.path.realpath(actual["Source"])
+            if actual and kind=="volume" and target.get("type")=="volume":
+                key=target.get("source")
+                name=(config.get("volumes",{}).get(key) or {}).get("name")
+                persistent=bool(name and name==actual.get("Name"))
+            ok=bool(persistent and desired==db)
+            print("LUNCH_OPS "+json.dumps({"phase":"persistent_data_preflight","mountType":kind,"sameDatabasePath":desired==db,"sameBackingMount":persistent,"ok":ok},separators=(",",":")))
+            sys.exit(0 if ok else 1)
+            ' "$actual_mounts" "$db_path"
+            old_mount_signature="$(docker inspect --format '{{json .Mounts}}' moyu-calendar-server)"
             docker compose -p "$project" up -d --no-deps --force-recreate --no-build --pull never moyu-calendar-server
             new_id="$(docker inspect --format '{{.Id}}' moyu-calendar-server)"
             new_image="$(docker inspect --format '{{.Image}}' moyu-calendar-server)"
-            new_volume="$(docker inspect --format '{{range .Mounts}}{{if and (eq .Destination "/app/data") (eq .Type "volume")}}{{.Name}}{{end}}{{end}}' moyu-calendar-server)"
+            new_mount_signature="$(docker inspect --format '{{json .Mounts}}' moyu-calendar-server)"
             test "$old_id" != "$new_id"
             test "$old_image" = "$new_image"
-            test "$old_volume" = "$new_volume"
-            echo 'LUNCH_OPS {"phase":"recreated","ok":true,"sameImage":true,"sameDataVolume":true}'
+            python3 -c '
+            import json,sys
+            def relevant(data,db):
+                matches=[m for m in json.loads(data) if db.startswith(m["Destination"].rstrip("/")+"/") or db==m["Destination"]]
+                m=max(matches,key=lambda item:len(item["Destination"]))
+                return (m.get("Type"),m.get("Destination"),m.get("Source"),m.get("Name"))
+            assert relevant(sys.argv[1],sys.argv[3])==relevant(sys.argv[2],sys.argv[3])
+            ' "$old_mount_signature" "$new_mount_signature" "$db_path"
+            echo 'LUNCH_OPS {"phase":"recreated","ok":true,"sameImage":true,"sameDataMount":true}'
             healthy=false
             for attempt in $(seq 1 15); do
               if curl -sf --max-time 3 -o /dev/null http://127.0.0.1:3001/api/health; then healthy=true; break; fi
