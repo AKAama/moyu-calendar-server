@@ -1,4 +1,4 @@
-import { CN_HOLIDAYS_2026, type HolidayDate } from '../data/cnHolidays.js';
+import { CN_HOLIDAYS, type HolidayDate } from '../data/cnHolidays.js';
 
 const DAY_MS = 24 * 60 * 60 * 1000;
 
@@ -20,7 +20,7 @@ export interface RestDayCountdown {
 
 // 当日是否在节假日数据中（法定假或补班）。
 export function getDayInfo(dateStr: string): HolidayDate | null {
-  return CN_HOLIDAYS_2026.find((item) => item.date === dateStr) ?? null;
+  return CN_HOLIDAYS.find((item) => item.date === dateStr) ?? null;
 }
 
 export function isTransferWorkday(dateStr: string): boolean {
@@ -106,7 +106,7 @@ function aggregateHolidayRanges(): HolidayRange[] {
   const ranges: HolidayRange[] = [];
   let current: HolidayRange | null = null;
 
-  for (const item of CN_HOLIDAYS_2026) {
+  for (const item of CN_HOLIDAYS) {
     if (item.type !== 'public_holiday') continue;
     if (current && current.name === item.name) {
       current.end = item.date;
@@ -125,7 +125,7 @@ export function getNextHoliday(dateStr: string): NextHoliday | null {
   const found = ranges.find((range) => parseDate(range.end) >= today);
 
   if (!found) {
-    // 数据集仅到 2026；跨年回退到下一年元旦。
+    // 查不到已公布的后续假期时，回退到下一年元旦。
     const year = today.getFullYear() + 1;
     const newYear = `${year}-01-01`;
     return {
