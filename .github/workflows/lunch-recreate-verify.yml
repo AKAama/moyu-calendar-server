@@ -28,14 +28,29 @@ jobs:
             old_id="$(docker inspect --format '{{.Id}}' moyu-calendar-server)"
             old_image="$(docker inspect --format '{{.Image}}' moyu-calendar-server)"
             expected_image="$(docker image inspect --format '{{.Id}}' "$REGISTRY_IMAGE:latest")"
-            current_service="$(docker compose ps -q moyu-calendar-server)"
+            project="$(docker inspect --format '{{index .Config.Labels "com.docker.compose.project"}}' moyu-calendar-server)"
+            service="$(docker inspect --format '{{index .Config.Labels "com.docker.compose.service"}}' moyu-calendar-server)"
+            project_dir="$(docker inspect --format '{{index .Config.Labels "com.docker.compose.project.working_dir"}}' moyu-calendar-server)"
+            project_ok=false
+            if [ -n "$project" ] && [ "$service" = moyu-calendar-server ] && [ "$project_dir" = "$(pwd -P)" ]; then project_ok=true; fi
+            current_service=""
+            if [ "$project_ok" = true ]; then current_service="$(docker compose -p "$project" ps -q moyu-calendar-server || true)"; fi
+            current_id=""
+            if [ -n "$current_service" ]; then current_id="$(docker inspect --format '{{.Id}}' "$current_service" 2>/dev/null || true)"; fi
             old_volume="$(docker inspect --format '{{range .Mounts}}{{if and (eq .Destination "/app/data") (eq .Type "volume")}}{{.Name}}{{end}}{{end}}' moyu-calendar-server)"
-            if [ "$old_id" != "$current_service" ] || [ "$old_image" != "$expected_image" ] || [ -z "$old_volume" ]; then
+            same_container=false
+            same_image=false
+            volume_ok=false
+            if [ "$old_id" = "$current_id" ]; then same_container=true; fi
+            if [ "$old_image" = "$expected_image" ]; then same_image=true; fi
+            if [ -n "$old_volume" ] && docker volume inspect "$old_volume" >/dev/null 2>&1; then volume_ok=true; fi
+            printf 'LUNCH_OPS {"phase":"preflight","projectMatches":%s,"sameContainer":%s,"sameLocalImage":%s,"dataVolumePresent":%s}\n' "$project_ok" "$same_container" "$same_image" "$volume_ok"
+            if [ "$project_ok" != true ] || [ "$same_container" != true ] || [ "$same_image" != true ] || [ "$volume_ok" != true ]; then
               echo 'LUNCH_OPS {"phase":"preflight","ok":false}'
               exit 1
             fi
-            echo 'LUNCH_OPS {"phase":"preflight","ok":true,"sameLocalImage":true,"dataVolumePresent":true}'
-            docker compose up -d --no-deps --force-recreate --no-build --pull never moyu-calendar-server
+            echo 'LUNCH_OPS {"phase":"preflight","ok":true}'
+            docker compose -p "$project" up -d --no-deps --force-recreate --no-build --pull never moyu-calendar-server
             new_id="$(docker inspect --format '{{.Id}}' moyu-calendar-server)"
             new_image="$(docker inspect --format '{{.Image}}' moyu-calendar-server)"
             new_volume="$(docker inspect --format '{{range .Mounts}}{{if and (eq .Destination "/app/data") (eq .Type "volume")}}{{.Name}}{{end}}{{end}}' moyu-calendar-server)"
